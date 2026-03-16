@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""
+termai — by Klyphic
+Natural language → Bash commands, anywhere.
+"""
+
+import os
+import sys
+import json
+import subprocess
+import datetime
+import argparse
+from pathlib import Path
+
+try:
+    import requests
+except ImportError:
+    print("\033[91m[ERROR]\033[0m 'requests' not found. Run: pip install requests")
+    sys.exit(1)
+
+# ─── PATHS ────────────────────────────────────────────────────────────────────
+
+CONFIG_FILE  = Path.home() / ".termai_config"
+HISTORY_FILE = Path.home() / ".termai_history.json"
+
+# ─── CONFIG ───────────────────────────────────────────────────────────────────
+
+NIM_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+MODEL   = "meta/llama-3.3-70b-instruct"
+
+DANGEROUS_PATTERNS = [
+    "rm -rf", "rm -r /", "mkfs", "dd if=", "chmod -R 777",
+    ":(){:|:&};:", "> /dev/sd", "mv /* ", "shutdown", "reboot",
+    "halt", "poweroff", "fdisk", "wipefs"
+]
+
+# ─── COLORS ───────────────────────────────────────────────────────────────────
+
+class C:
+    RESET   = "\033[0m"
+    BOLD    = "\033[1m"
+    GREEN   = "\033[92m"
+    CYAN    = "\033[96m"
+    YELLOW  = "\033[93m"
+    RED     = "\033[91m"
+    MAGENTA = "\033[95m"
+    DIM     = "\033[2m"
+    BG_RED  = "\033[41m"
+
+def g(t):   return f"{C.GREEN}{t}{C.RESET}"
+def c(t):   return f"{C.CYAN}{t}{C.RESET}"
+def y(t):   return f"{C.YELLOW}{t}{C.RESET}"
+def r(t):   return f"{C.RED}{t}{C.RESET}"
+def m(t):   return f"{C.MAGENTA}{t}{C.RESET}"
+def b(t):   return f"{C.BOLD}{t}{C.RESET}"
+def dim(t): return f"{C.DIM}{t}{C.RESET}"
+
+# ─── BANNER ───────────────────────────────────────────────────────────────────
+
+def banner():
+    print(g("""
+  ╔═════════════════════════════════════╗
+  ║   ░▒▓  termai  ▓▒░   by Klyphic    ║
+  ╚═════════════════════════════════════╝"""))
+    print(dim("  Natural language → Bash · LLaMA 3.3 70B\n"))
+
+# ─── API KEY RESOLUTION ───────────────────────────────────────────────────────
+
+def get_api_key():
+    # 1. Environment variable takes priority
+    key = os.environ.get("NVIDIA_NIM_API_KEY", "").strip()
+    if key:
+        return key
+
+    # 2. Config file fallback
+    if CONFIG_FILE.exists():
+        try:
+            cfg = json.loads(CONFIG_FILE.read_text())
+            key = cfg.get("api_key", "").strip()
+            if key:
+                return key
+        except Exception:
+            pass
+
+    # 3. First-run setup
+    return first_run_setup()
+
+def first_run_setup():
+    print(c("\n  ⚙  First time setup — termai by Klyphic"))
+    print(dim("  ─────────────────────────────────────────"))
+    print(y("  NVIDIA NIM API key needed."))
+    print(dim("  Get one free at: https://build.nvidia.com\n"))
+
+    try:
+        key = input(g("  Paste your API key: ")).strip()
+    except KeyboardInterrupt:
+        print(r("\n\n  Setup cancelled.\n"))
+        sys.exit(0)
+
+    if not key:
+        print(r("  No key entered. Exiting.\n"))
+        sys.exit(1)
+
+    cfg = {"api_key": key}
+    CONFIG_FILE.write_text(json.dumps(cfg, indent=2))
+    CONFIG_FILE.chmod(0o600)  # owner read/write only
+    print(g(f"\n  ✓ Key saved to {CONFIG_FILE}"))
+    print(dim("  Tip: You can also set NVIDIA_NIM_API_KEY in ~/.bashrc\n"))
+    return key
+
+# ─── HISTORY ──────────────────────────────────────────────────────────────────
+
+def load_history():
+    if HISTORY_FILE.exists():
+        try:
+            return json.loads(HISTORY_FILE.read_text())
+        except Exception:
+            return []
+    return []
+
+def save_to_history(query, command, cwd, executed=False, output=""):
+    history = load_history()
+    history.append({
+        "timestamp": datetime.datetime.now().isoformat(),
+        "cwd":       cwd,
+        "query":     query,
+        "command":   command,
+        "executed":  executed,
+        "output":    output[:500] if output else ""
+    })
+    history = history[-200:]
+    HISTORY_FILE.write_text(json.dumps(history, indent=2))
+
+def show_history(n=20):
+    history = load_history()
+    if not history:
+        print(y("\n  No history yet. Run: termai \"do something\"\n"))
+        return
+
+    print(c(f"\n  📜 termai history (last {min(len(history), n)} entries)"))
+    print(dim("  " + "─" * 54))
+
+    for entry in reversed(history[-n:]):
+        ts    = entry["timestamp"][5:16].replace("T", " ")
+        query = entry["query"][:44] + ("…" if len(entry["query"]) > 44 else "")
+        cmd   = entry["command"]
+        cwd   = entry.get("cwd", "")
+        ran   = g("✓ ran") if entry["executed"] else dim("· skipped")
+
+        print(f"\n  {dim(ts)}  {ran}  {dim(cwd)}")
+        print(f"  {dim('?')} {y(query)}")
+        print(f"  {dim('$')} {g(cmd)}")
+    print()
+
+# ─── NIM API ──────────────────────────────────────────────────────────────────
+
+SYSTEM_GENERATE = """You are an expert bash command generator for Linux/Android Termux (non-root).
+The user describes a task in natural language. Return ONLY the raw bash command — no explanation, no markdown, no backticks, no extra text.
+Rules:
+- Prefer standard Termux-compatible tools (busybox, GNU utils, python3, git, curl, etc.)
+- No sudo — non-root environment
+- Use && or pipes for multi-step tasks
+- Output the command only, nothing else"""
+
+SYSTEM_EXPLAIN = """You are an expert bash teacher. Explain the given bash command clearly:
+1. What it does overall (1 sentence)
+2. Each part / flag broken down
+3. Any gotchas or things to watch out for
+Plain text only, no markdown headers, concise but complete."""
+
+SYSTEM_FIX = """You are an expert bash debugger for Linux/Android Termux (non-root).
+A bash command was run and it failed with an error. Your job is to return a fixed version of the command.
+Return ONLY the corrected raw bash command — no explanation, no markdown, no backticks, no extra text.
+Rules:
+- Prefer standard Termux-compatible tools
+- No sudo — non-root environment
+- Output the fixed command only, nothing else"""
+
+def call_nim(system, user, api_key):
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type":  "application/json"
+    }
+    payload = {
+        "model":       MODEL,
+        "messages":    [
+            {"role": "system", "content": system},
+            {"role": "user",   "content": user}
+        ],
+        "temperature": 0.2,
+        "max_tokens":  512
+    }
+    try:
+        resp = requests.post(NIM_URL, headers=headers, json=payload, timeout=30)
+        resp.raise_for_status()
+        return resp.json()["choices"][0]["message"]["content"].strip()
+    except requests.exceptions.ConnectionError:
+        print(r("\n  [ERROR] Cannot reach NIM API. Check connection.\n"))
+        sys.exit(1)
+    except requests.exceptions.HTTPError as e:
+        print(r(f"\n  [ERROR] API error: {e}\n"))
+        sys.exit(1)
+
+# ─── SAFETY ───────────────────────────────────────────────────────────────────
+
+def is_dangerous(command):
+    cmd_lower = command.lower()
+    for pattern in DANGEROUS_PATTERNS:
+        if pattern in cmd_lower:
+            return pattern
+    return None
+
+# ─── EXECUTION ────────────────────────────────────────────────────────────────
+
+MAX_RETRIES = 5
+
+def run_command(command):
+    print(f"\n  {dim('$')} {g(command)}\n")
+    print(dim("  " + "─" * 54))
+    try:
+        result = subprocess.run(
+            command, shell=True, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        )
+        output = result.stdout
+        if output:
+            for line in output.splitlines():
+                print(f"  {line}")
+        else:
+            print(dim("  (no output)"))
+        print(dim("  " + "─" * 54))
+        rc_color = g if result.returncode == 0 else r
+        print(f"  exit {rc_color(str(result.returncode))}\n")
+        return output, result.returncode
+    except Exception as e:
+        print(r(f"\n  [ERROR] {e}\n"))
+        return str(e), 1
+
+def ask_fix_permission(attempt, fixed_cmd):
+    """Ask user if they want to run the AI-fixed command."""
+    danger = is_dangerous(fixed_cmd)
+    if danger:
+        print(f"  {C.BG_RED}{C.BOLD} ⚠ DANGER {C.RESET} {r('Dangerous pattern in fix:')} {y(repr(danger))}\n")
+
+    try:
+        prompt = r(f"  [{attempt}/{MAX_RETRIES}] Run fixed command? [y/N]: ") if danger \
+            else y(f"  [{attempt}/{MAX_RETRIES}] AI found a fix. Run it? [y/N]: ")
+        choice = input(prompt).strip().lower()
+        return choice == "y", danger
+    except KeyboardInterrupt:
+        print(y("\n\n  Aborted.\n"))
+        return False, danger
+
+def agentic_run(query, command, api_key, cwd, auto_run=False):
+    """Run command, auto-fix on error — up to MAX_RETRIES attempts."""
+    attempt      = 1
+    current_cmd  = command
+    final_output = ""
+    final_rc     = 0
+
+    while attempt <= MAX_RETRIES:
+        output, rc = run_command(current_cmd)
+        final_output = output
+        final_rc     = rc
+
+        # ── Success ──
+        if rc == 0:
+            if attempt > 1:
+                print(g(f"  ✓ Fixed and working on attempt {attempt}!\n"))
+            save_to_history(query, current_cmd, cwd, executed=True, output=output)
+            return
+
+        # ── Failed ──
+        if attempt == MAX_RETRIES:
+            print(r(f"  ✗ Failed after {MAX_RETRIES} attempts. Giving up.\n"))
+            save_to_history(query, current_cmd, cwd, executed=True, output=output)
+            return
+
+        # ── Ask AI for fix ──
+        print(r(f"  ✗ Error detected (exit {rc})"))
+        print(dim(f"  ⠋ AI analyzing error..."), end="\r")
+
+        fix_prompt = f"""Original task: {query}
+Failed command: {current_cmd}
+Error output:
+{output.strip()[-800:]}
+
+Return only the fixed bash command."""
+
+        fixed_cmd = call_nim(SYSTEM_FIX, fix_prompt, api_key)
+        print(f"  {y('⚡ AI fix:')} {g(fixed_cmd)}          \n")
+
+        # ── Same command? Don't loop forever ──
+        if fixed_cmd.strip() == current_cmd.strip():
+            print(y("  AI suggested same command. Stopping.\n"))
+            save_to_history(query, current_cmd, cwd, executed=True, output=output)
+            return
+
+        # ── Get permission ──
+        if auto_run:
+            danger = is_dangerous(fixed_cmd)
+            if danger:
+                print(f"  {C.BG_RED}{C.BOLD} ⚠ DANGER {C.RESET} {r('Dangerous fix detected — manual confirm required.')}\n")
+                approved, _ = ask_fix_permission(attempt + 1, fixed_cmd)
+            else:
+                print(dim(f"  [{attempt + 1}/{MAX_RETRIES}] Auto-running fix...\n"))
+                approved = True
+        else:
+            approved, _ = ask_fix_permission(attempt + 1, fixed_cmd)
+
+        if not approved:
+            print(dim("  Fix skipped. Stopping.\n"))
+            save_to_history(query, current_cmd, cwd, executed=True, output=output)
+            return
+
+        current_cmd = fixed_cmd
+        attempt    += 1
+
+# ─── MAIN ─────────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="termai",
+        description="termai by Klyphic — natural language to bash, anywhere",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""examples:
+  termai "list all files sorted by size"
+  termai "find all .py files modified today" --explain
+  termai "zip everything in this folder" --run
+  termai --history
+  termai --config"""
+    )
+    parser.add_argument("query",    nargs="?", help="What you want to do (plain English)")
+    parser.add_argument("--explain","-e", action="store_true", help="Explain the command before running")
+    parser.add_argument("--run",    "-r", action="store_true", help="Auto-run + auto-apply fixes without asking")
+    parser.add_argument("--history","-H", action="store_true", help="Show command history")
+    parser.add_argument("--config", "-c", action="store_true", help="Reconfigure API key")
+    parser.add_argument("--version","-v", action="store_true", help="Show version")
+
+    args = parser.parse_args()
+
+    # ── Version ──
+    if args.version:
+        print(f"\n  {g('termai')} {dim('v1.1.0')}  {m('by Klyphic')}\n")
+        return
+
+    # ── Reconfigure ──
+    if args.config:
+        if CONFIG_FILE.exists():
+            CONFIG_FILE.unlink()
+        first_run_setup()
+        return
+
+    banner()
+
+    # ── History ──
+    if args.history:
+        show_history()
+        return
+
+    # ── Need a query ──
+    if not args.query:
+        print(y("  Usage:  termai \"<what you want to do>\""))
+        print(y("  Flags:  --explain  --run  --history  --config\n"))
+        print(dim("  Example: termai \"find large files over 100MB\""))
+        print(dim("           termai \"git log last 5 commits\" --explain\n"))
+        return
+
+    query = args.query
+    cwd   = os.getcwd()
+
+    print(f"  {dim('cwd:')} {dim(cwd)}")
+    print(f"  {dim('?')}   {y(query)}\n")
+
+    # ── Get API key ──
+    api_key = get_api_key()
+
+    # ── Generate ──
+    print(dim("  ⠋ Generating command..."), end="\r")
+    command = call_nim(SYSTEM_GENERATE, query, api_key)
+    print(f"  {c('$')} {g(command)}          \n")
+
+    # ── Explain ──
+    if args.explain:
+        print(dim("  ⠋ Explaining..."), end="\r")
+        explanation = call_nim(SYSTEM_EXPLAIN, command, api_key)
+        print(f"  {m('Explanation:')}")
+        for line in explanation.splitlines():
+            print(f"    {line}")
+        print()
+
+    # ── Danger check ──
+    danger = is_dangerous(command)
+    if danger:
+        print(f"  {C.BG_RED}{C.BOLD} ⚠ DANGER {C.RESET} {r('Pattern detected:')} {y(repr(danger))}")
+        print(f"  {r('This may cause irreversible damage. Be very sure.')}\n")
+
+    # ── Run decision ──
+    if args.run and not danger:
+        choice = "y"
+    else:
+        try:
+            prompt = r("  Run anyway? [y/N]: ") if danger else g("  Run? [y/N]: ")
+            choice = input(prompt).strip().lower()
+        except KeyboardInterrupt:
+            print(y("\n\n  Aborted.\n"))
+            save_to_history(query, command, cwd, executed=False)
+            return
+
+    if choice == "y":
+        agentic_run(query, command, api_key, cwd, auto_run=args.run)
+    else:
+        print(dim("  Skipped. Saved to history.\n"))
+        save_to_history(query, command, cwd, executed=False)
+
+if __name__ == "__main__":
+    main()
